@@ -5,7 +5,9 @@ import android.os.Build
 import android.util.Log
 import com.example.diagnostics.AppDiagnostics
 import com.example.tomato.engine.EngineLibrary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -14,6 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
@@ -59,7 +62,9 @@ class TomatoEngineInstaller(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val upstreamWebUrl: String = UPSTREAM_URL,
+    private val upstreamApiUrl: String = "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest"
 ) {
     private val root = File(context.filesDir, "tomato_engine")
     private val stateFile = File(root, "state.json")
@@ -147,26 +152,126 @@ class TomatoEngineInstaller(
         root.deleteRecursively()
     }
 
-    /** Newest upstream release (GitHub), with its Android assets. */
+    /**
+     * Newest upstream release (GitHub), with its Android assets.
+     *
+     * Prefers GitHub's web redirect + `SHA256SUMS-android.txt` because unauthenticated `api.github.com`
+     * is limited to 60 requests/hour per public IP (frequently returning HTTP 403 on shared ISP/NAT
+     * networks). Falls back to the GitHub Releases API if the web checksums layout ever changes.
+     */
     suspend fun latestRelease(): EngineRelease = withContext(Dispatchers.IO) {
+        val webResult = runCatching { latestReleaseViaWeb() }
+        webResult.getOrNull()?.let { return@withContext it }
+        webResult.exceptionOrNull()?.let { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "Web release lookup failed (${err.message}); falling back to GitHub API")
+        }
+        latestReleaseViaApi()
+    }
+
+    private fun latestReleaseViaWeb(): EngineRelease {
+        val noRedirectClient = client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val tag = resolveLatestTag(noRedirectClient)
+            ?: throw EngineInstallException("Couldn't determine the latest engine release version.")
+        val baseDownloadUrl = "$upstreamWebUrl/releases/download/$tag"
+        for (checksumsFile in CHECKSUM_FILES) {
+            val request = Request.Builder()
+                .url("$baseDownloadUrl/$checksumsFile")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) continue
+                val assets = parseSha256Sums(response.body?.string().orEmpty(), baseDownloadUrl)
+                if (assets.isNotEmpty()) return EngineRelease(tag, assets)
+            }
+        }
+        throw EngineInstallException("Couldn't read checksums for engine release $tag.")
+    }
+
+    private fun resolveLatestTag(noRedirectClient: OkHttpClient): String? {
+        val latestUrl = "$upstreamWebUrl/releases/latest"
+        for (useHead in listOf(true, false)) {
+            val builder = Request.Builder()
+                .url(latestUrl)
+                .header("User-Agent", USER_AGENT)
+            if (useHead) builder.head() else builder.get()
+            try {
+                noRedirectClient.newCall(builder.build()).execute().use { response ->
+                    val location = response.header("Location")
+                    tagFromReleaseUrl(location)?.let { return it }
+                    tagFromReleaseUrl(response.request.url.toString())?.let { return it }
+                    if (!response.isRedirect && !response.isSuccessful && !useHead) {
+                        throw EngineInstallException("Couldn't check for engine updates (HTTP ${response.code}).")
+                    }
+                }
+            } catch (e: IOException) {
+                if (!useHead) throw e
+            }
+        }
+        return null
+    }
+
+    private fun latestReleaseViaApi(): EngineRelease {
         val request = Request.Builder()
-            .url("https://api.github.com/repos/$UPSTREAM_REPO/releases/latest")
+            .url(upstreamApiUrl)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw EngineInstallException("Couldn't check for engine updates (HTTP ${response.code}).")
-            parseRelease(JSONObject(response.body?.string().orEmpty()))
+            if (!response.isSuccessful) {
+                val body = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+                val remaining = response.header("X-RateLimit-Remaining")?.toIntOrNull()
+                if (response.code == 403 && (remaining == 0 || body.contains("rate limit", ignoreCase = true))) {
+                    throw EngineInstallException("GitHub API rate limit exceeded (HTTP 403). Please try again in a few minutes.")
+                }
+                throw EngineInstallException("Couldn't check for engine updates (HTTP ${response.code}).")
+            }
+            return parseRelease(JSONObject(response.body?.string().orEmpty()))
         }
     }
 
-    private fun downloadVerified(asset: EngineAsset, target: File, onProgress: (Float?) -> Unit) {
+    private suspend fun downloadVerified(asset: EngineAsset, target: File, onProgress: (Float?) -> Unit) {
         val expected = asset.sha256 ?: throw EngineInstallException("This engine build has no checksum, so it can't be verified.")
+        var lastError: IOException? = null
+        for (attempt in 1..MAX_DOWNLOAD_ATTEMPTS) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            try {
+                downloadVerifiedOnce(asset, expected, target, onProgress)
+                return
+            } catch (e: CancellationException) {
+                target.delete()
+                throw e
+            } catch (e: EngineInstallException) {
+                target.delete()
+                throw e
+            } catch (e: IOException) {
+                target.delete()
+                lastError = e
+                if (attempt >= MAX_DOWNLOAD_ATTEMPTS) break
+                Log.w(TAG, "Engine download attempt $attempt failed (${e.message}); retrying")
+                delay(1_500L * attempt)
+            }
+        }
+        throw lastError ?: EngineInstallException("Engine download failed.")
+    }
+
+    private suspend fun downloadVerifiedOnce(
+        asset: EngineAsset,
+        expectedSha256: String,
+        target: File,
+        onProgress: (Float?) -> Unit
+    ) {
         val request = Request.Builder().url(asset.url).header("User-Agent", USER_AGENT).build()
         val digest = MessageDigest.getInstance("SHA-256")
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw EngineInstallException("Engine download failed (HTTP ${response.code}).")
-            val body = response.body ?: throw EngineInstallException("Engine download failed (empty response).")
+            if (!response.isSuccessful) {
+                if (response.code in 500..599) throw IOException("Engine download failed (HTTP ${response.code}).")
+                throw EngineInstallException("Engine download failed (HTTP ${response.code}).")
+            }
+            val body = response.body ?: throw IOException("Engine download failed (empty response).")
             val total = body.contentLength().takeIf { it > 0 } ?: asset.size
             body.byteStream().use { input ->
                 FileOutputStream(target).use { output ->
@@ -174,6 +279,7 @@ class TomatoEngineInstaller(
                     var done = 0L
                     var lastPercent = -1
                     while (true) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
@@ -193,7 +299,7 @@ class TomatoEngineInstaller(
             }
         }
         val actual = digest.digest().toHex()
-        if (!actual.equals(expected, ignoreCase = true)) {
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
             target.delete()
             throw EngineInstallException("The engine download is damaged (checksum mismatch). Please try again.")
         }
@@ -297,22 +403,57 @@ class TomatoEngineInstaller(
             "Java_com_pofl_fanqienoveldownloader_RustWebChromeClient_onPermissionRequestNative"
         )
 
-        private const val PINNED_TAG = "unsigned-v2026.10.29-1422-r774"
-        private const val PINNED_VERSION = "2026.10.29-1422"
+        private const val PINNED_TAG = "unsigned-v2026.12.28-1303-r984"
+        private const val PINNED_VERSION = "2026.12.28-1303"
+        private const val MAX_DOWNLOAD_ATTEMPTS = 3
+        private val CHECKSUM_FILES = listOf("SHA256SUMS-android.txt", "SHA256SUMS-unsigned.txt")
+        private val RELEASE_TAG_PATTERN = Regex("""/releases/tag/([^/?#]+)""")
+        private val SHA256SUM_LINE = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
 
         /** The engine build this app version was tested with (used for first installs). */
         val PINNED_RELEASE = EngineRelease(
             tag = PINNED_TAG,
             assets = mapOf(
-                "arm64-v8a" to pinnedAsset("arm64-v8a", 20_916_698, "1726f6ad8b751e49c4b579874c3ca9e8bbe60c4d91470b1ce92436923676e9b3"),
-                "armeabi-v7a" to pinnedAsset("armeabi-v7a", 16_623_480, "5f26917a61f5fd722178cb440c44d992eff8fd65119783489da97393c931638b"),
-                "x86_64" to pinnedAsset("x86_64", 23_003_497, "8814901fd35d46f6dd9eed6587e9c8e53b18a016f0cd85d8816ecb12274bca4a")
+                "arm64-v8a" to pinnedAsset("arm64-v8a", 23_621_243, "7f32bb15924c437edce6d7f3cc7ca3fea98d629d617324c2671d556f9b8b5d13"),
+                "armeabi-v7a" to pinnedAsset("armeabi-v7a", 18_514_330, "623e86ea4ffde897e5618a644c3d531060dd814efc9d78ddd244a1c4845537c1"),
+                "x86_64" to pinnedAsset("x86_64", 25_350_595, "f43322a30cd81337f27b4c3a7298ebeeb55d0d61349ec4dc8b370a21d196277c")
             )
         )
 
         private fun pinnedAsset(abi: String, size: Long, sha256: String): EngineAsset {
             val name = "FanqieNovelDownloader-$PINNED_VERSION-android-$abi.apk"
             return EngineAsset(name, "$UPSTREAM_URL/releases/download/$PINNED_TAG/$name", size, sha256)
+        }
+
+        internal fun tagFromReleaseUrl(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            val raw = RELEASE_TAG_PATTERN.find(url)?.groupValues?.getOrNull(1)?.trim() ?: return null
+            if (raw.isEmpty()) return null
+            return try {
+                URLDecoder.decode(raw, "UTF-8").takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                raw
+            }
+        }
+
+        internal fun parseSha256Sums(content: String, baseDownloadUrl: String): Map<String, EngineAsset> {
+            val base = baseDownloadUrl.trimEnd('/')
+            val assets = LinkedHashMap<String, EngineAsset>()
+            for (rawLine in content.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val match = SHA256SUM_LINE.matchEntire(line) ?: continue
+                val sha256 = match.groupValues[1].lowercase()
+                val fileName = match.groupValues[2].trim().substringAfterLast('/').substringAfterLast('\\')
+                val abi = SUPPORTED_ABIS.firstOrNull { fileName.endsWith("-android-$it.apk", ignoreCase = true) } ?: continue
+                assets[abi] = EngineAsset(
+                    name = fileName,
+                    url = "$base/$fileName",
+                    size = 0L,
+                    sha256 = sha256
+                )
+            }
+            return assets
         }
 
         internal fun parseRelease(json: JSONObject): EngineRelease {

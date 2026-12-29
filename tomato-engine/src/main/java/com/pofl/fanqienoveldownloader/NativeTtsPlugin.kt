@@ -4,6 +4,7 @@ import android.app.Activity
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
@@ -42,6 +43,25 @@ class NativeTtsPlugin(activity: Activity) : Plugin(activity) {
     @Command
     fun stop(invoke: Invoke) {
         invoke.resolve()
+    }
+
+    @Command
+    fun wait(invoke: Invoke) = status(invoke)
+
+    @Command
+    fun engines(invoke: Invoke) {
+        val result = JSObject()
+        result.put("supported", false)
+        result.put("engines", JSArray())
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun voices(invoke: Invoke) {
+        val result = JSObject()
+        result.put("supported", false)
+        result.put("voices", JSArray())
+        invoke.resolve(result)
     }
 
     private companion object {

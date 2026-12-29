@@ -181,9 +181,14 @@ class TomatoViewModel(application: Application) : AndroidViewModel(application) 
         _engineUpdate.value = EngineUpdateUi(running = true, progress = null, message = "Checking for a newer engine…")
         viewModelScope.launch {
             val message = try {
-                repository.updateEngine { progress ->
-                    _engineUpdate.value = EngineUpdateUi(running = true, progress = progress, message = "Downloading the new engine…")
-                }
+                repository.updateEngine(
+                    onProgress = { progress ->
+                        _engineUpdate.value = EngineUpdateUi(running = true, progress = progress, message = "Downloading the new engine…")
+                    },
+                    onStatus = { status ->
+                        _engineUpdate.value = EngineUpdateUi(running = true, progress = null, message = status)
+                    }
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

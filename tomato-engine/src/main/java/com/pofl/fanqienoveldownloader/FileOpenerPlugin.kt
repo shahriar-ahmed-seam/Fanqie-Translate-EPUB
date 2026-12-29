@@ -126,6 +126,34 @@ class FileOpenerPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(result)
     }
 
+    // Additional commands added in upstream builds through 2026-12-28 (r984).
+
+    @Command
+    fun openAppSettings(invoke: Invoke) = notAvailable(invoke)
+
+    @Command
+    fun performHapticTick(invoke: Invoke) {
+        val result = JSObject()
+        result.put("performed", false)
+        result.put("native", false)
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun recreateSaveDirectory(invoke: Invoke) = notAvailable(invoke)
+
+    @Command
+    fun renameExportFile(invoke: Invoke) = notAvailable(invoke)
+
+    @Command
+    fun deleteEmptyExportDirectory(invoke: Invoke) = notAvailable(invoke)
+
+    @Command
+    fun copyContentUriTo(invoke: Invoke) = notAvailable(invoke)
+
+    @Command
+    fun pickLegacyDrama(invoke: Invoke) = notAvailable(invoke)
+
     private fun resolveSetting(invoke: Invoke, key: String, value: Boolean) {
         val result = JSObject()
         result.put("enabled", false)

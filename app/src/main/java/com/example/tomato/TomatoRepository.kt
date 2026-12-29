@@ -160,7 +160,10 @@ class TomatoRepository(
      * Looks for a newer upstream engine. A new engine is only kept if this app's runtime can start it;
      * otherwise the current one stays. Returns a message for the user.
      */
-    suspend fun updateEngine(onProgress: (Float?) -> Unit): String = withContext(Dispatchers.IO) {
+    suspend fun updateEngine(
+        onProgress: (Float?) -> Unit,
+        onStatus: (String) -> Unit = {}
+    ): String = withContext(Dispatchers.IO) {
         val installer = installer ?: return@withContext "Not available"
         val current = installer.installed() ?: return@withContext "Install the engine first."
         if (dao.getActive().isNotEmpty()) return@withContext "Wait for the running downloads to finish first."
@@ -169,6 +172,7 @@ class TomatoRepository(
             return@withContext "The engine is up to date (${current.label})."
         }
         val candidate = installer.download(latest, onProgress)
+        onStatus("Starting the new engine…")
         if (tryEngine(candidate, keepPrevious = true)) {
             installer.discard(current)
             "Updated the engine to ${candidate.label}."

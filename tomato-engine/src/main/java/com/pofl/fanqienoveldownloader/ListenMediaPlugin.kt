@@ -45,4 +45,49 @@ class ListenMediaPlugin(activity: Activity) : Plugin(activity) {
     fun stop(invoke: Invoke) {
         invoke.resolve()
     }
+
+    @Command
+    fun wait(invoke: Invoke) = poll(invoke)
+
+    @Command
+    fun audioProbe(invoke: Invoke) {
+        val result = JSObject()
+        result.put("supported", false)
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun audioStatus(invoke: Invoke) {
+        val result = JSObject()
+        result.put("supported", false)
+        result.put("playing", false)
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun audioWait(invoke: Invoke) = audioStatus(invoke)
+
+    @Command
+    fun audioLoad(invoke: Invoke) = invoke.reject(NOT_AVAILABLE)
+
+    @Command
+    fun audioPlay(invoke: Invoke) = invoke.reject(NOT_AVAILABLE)
+
+    @Command
+    fun audioPause(invoke: Invoke) = invoke.reject(NOT_AVAILABLE)
+
+    @Command
+    fun audioSeek(invoke: Invoke) = invoke.reject(NOT_AVAILABLE)
+
+    @Command
+    fun audioRate(invoke: Invoke) = invoke.reject(NOT_AVAILABLE)
+
+    @Command
+    fun audioStop(invoke: Invoke) {
+        invoke.resolve()
+    }
+
+    private companion object {
+        const val NOT_AVAILABLE = "Listening controls aren't available inside Fanqie Translate"
+    }
 }
